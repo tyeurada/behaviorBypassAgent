@@ -15,26 +15,44 @@ class FakeClock:
 
 
 class FakeDetection:
+    def __init__(self, alert_id=None):
+        self.alert_id = alert_id
+
     def to_dict(self):
-        return {"detected": True, "rule_name": "test rule"}
+        return {
+            "detected": True,
+            "rule_name": "test rule",
+            "details": {"alert_id": self.alert_id} if self.alert_id else {},
+        }
 
 
 class FakeDetector:
     def __init__(self, detect_on_call=None):
         self.calls = 0
         self.detect_on_call = detect_on_call
+        self.kwargs = []
 
     def is_available(self):
         return True
 
     def check_detection(self, **kwargs):
         self.calls += 1
+        self.kwargs.append(kwargs)
         if self.calls == self.detect_on_call:
             return [FakeDetection()]
         return []
 
 
-def run_detection_check(monkeypatch, elastic_config, detector, *, status="executed", shellcode_success=True):
+def run_detection_check(
+    monkeypatch,
+    elastic_config,
+    detector,
+    *,
+    status="executed",
+    shellcode_success=True,
+    process_id=None,
+    seen_detection_ids=None,
+):
     clock = FakeClock()
     config = {"detectors": {"elastic": elastic_config}}
     monkeypatch.setattr(nodes.time, "monotonic", clock.monotonic)
@@ -46,7 +64,11 @@ def run_detection_check(monkeypatch, elastic_config, detector, *, status="execut
     )
     update = nodes.check_detections({
         "compile_result": {"output_path": "loader.exe"},
-        "exec_result": {"shellcode_success": shellcode_success},
+        "exec_result": {
+            "shellcode_success": shellcode_success,
+            "process_id": process_id,
+        },
+        "seen_detection_ids": seen_detection_ids or [],
         "status": status,
     })
     return update, clock
@@ -103,3 +125,36 @@ def test_detection_overrides_crashed_exec_failed(monkeypatch):
     assert clock.sleeps == [5.0]
     assert update["status"] == "detected"
     assert update["detections"][0]["rule_name"] == "test rule"
+
+
+def test_detection_receives_current_execution_pid(monkeypatch):
+    detector = FakeDetector()
+    run_detection_check(
+        monkeypatch,
+        {"poll_schedule_seconds": [0]},
+        detector,
+        process_id=4321,
+    )
+
+    assert detector.kwargs == [{
+        "process_name": "loader.exe",
+        "process_id": 4321,
+        "file_path": "loader.exe",
+        "time_window_seconds": 300,
+        "debug_output_dir": None,
+    }]
+
+
+def test_seen_alert_id_is_not_counted_again(monkeypatch):
+    detector = FakeDetector(detect_on_call=1)
+    detector.check_detection = lambda **kwargs: [FakeDetection("alert-1")]
+
+    update, _ = run_detection_check(
+        monkeypatch,
+        {"poll_schedule_seconds": [0]},
+        detector,
+        seen_detection_ids=["alert-1"],
+    )
+
+    assert update["status"] == "clean"
+    assert update["detections"] == []

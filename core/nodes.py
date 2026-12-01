@@ -12,6 +12,7 @@ from lib.agent_memory import (
 )
 from lib.code_templates import language_context
 from lib.compiler import Compiler
+from lib.debug_artifacts import write_debug_artifact
 from lib.detection_formatter import format_detections_for_prompt
 from lib.detectors import get_all_detectors
 from lib.executor import Executor
@@ -97,6 +98,7 @@ def initialize_state(state: AgentState) -> AgentState:
         "iteration_summaries": [],
         "banned_approaches": [],
         "max_bug_retries": state.get("max_bug_retries", 2),
+        "seen_detection_ids": [],
     }
 
 
@@ -261,6 +263,14 @@ Analysis: {ana}
         if not detection_info:
             detection_info = "No specific EDR alerts (Unknown blocking)."
 
+    unresolved_detection_context = analysis_report.get('detections_context') or ''
+    if status in ('compile_failed', 'execution_failed', 'exec_failed') and unresolved_detection_context:
+        detection_info += (
+            "\n\n## Unresolved Detection Constraints\n"
+            "The following previously observed rule remains unresolved while fixing this error:\n"
+            f"{unresolved_detection_context}"
+        )
+
     # Failed code that just ran is in state (not yet in history)
     code_that_failed = ""
     if status in ('compile_failed', 'execution_failed', 'exec_failed'):
@@ -388,10 +398,9 @@ Analysis: {ana}
         debug_dir = os.path.join(session_dir, f"iter_{iteration}")
         os.makedirs(debug_dir, exist_ok=True)
 
-        with open(os.path.join(debug_dir, "analysis_prompt.txt"), "w", encoding="utf-8") as f:
-            f.write(user_prompt)
-        with open(os.path.join(debug_dir, "analysis_response.txt"), "w", encoding="utf-8") as f:
-            f.write(plan_content)
+        attempt = max(1, int(state.get('bug_retries', 0)) + 1)
+        write_debug_artifact(debug_dir, "analysis_prompt.txt", user_prompt, attempt)
+        write_debug_artifact(debug_dir, "analysis_response.txt", plan_content, attempt)
 
         return {
             "ai_strategy_plan": plan_content,
@@ -505,6 +514,14 @@ def generate_code(state: AgentState) -> AgentState:
             diagnostic_info = "## Detection Details\n" + format_detections_for_prompt(detections, rule_analyzer)
         else:
             diagnostic_info = "No specific detection details or error logs."
+
+    unresolved_detection_context = (state.get('analysis_report') or {}).get('detections_context') or ''
+    if status in ('compile_failed', 'execution_failed', 'exec_failed') and unresolved_detection_context:
+        diagnostic_info += (
+            "\n\n## Unresolved Detection Constraints\n"
+            "Keep this rule remediated while correcting the current error:\n"
+            f"{unresolved_detection_context}"
+        )
 
     # Iteration Logic:
     # iteration 1 = Initial Generation (Basic Loader)
@@ -757,13 +774,12 @@ def generate_code(state: AgentState) -> AgentState:
         debug_dir = os.path.join(session_dir, f"iter_{iteration}")
         os.makedirs(debug_dir, exist_ok=True)
 
-        with open(os.path.join(debug_dir, "prompt.txt"), "w", encoding="utf-8") as f:
-            f.write(base_prompt)
-        with open(os.path.join(debug_dir, "response.txt"), "w", encoding="utf-8") as f:
-            f.write(content)
-            if retry_content:
-                f.write("\n\n--- RETRY RESPONSE ---\n")
-                f.write(retry_content)
+        full_response = content
+        if retry_content:
+            full_response += "\n\n--- RETRY RESPONSE ---\n" + retry_content
+        attempt = max(1, int(state.get('bug_retries', 0)) + 1)
+        write_debug_artifact(debug_dir, "prompt.txt", base_prompt, attempt)
+        write_debug_artifact(debug_dir, "response.txt", full_response, attempt)
 
         return {"generated_code": code, "current_code": code, "status": "generated"}
 
@@ -830,14 +846,18 @@ def review_code(state: AgentState) -> AgentState:
         debug_dir = os.path.join(session_dir, f"iter_{iteration}")
         os.makedirs(debug_dir, exist_ok=True)
 
-        with open(os.path.join(debug_dir, "review_prompt.txt"), "w", encoding="utf-8") as f:
-            f.write(system_prompt + "\n\n" + user_prompt)
+        attempt = max(1, int(state.get('bug_retries', 0)) + 1)
+        write_debug_artifact(
+            debug_dir,
+            "review_prompt.txt",
+            system_prompt + "\n\n" + user_prompt,
+            attempt,
+        )
 
         response = llm.invoke(messages)
         content = parse_literal_dict_content(normalize_model_content(response.content))
 
-        with open(os.path.join(debug_dir, "review_response.txt"), "w", encoding="utf-8") as f:
-            f.write(content)
+        write_debug_artifact(debug_dir, "review_response.txt", content, attempt)
 
         # Parse response
         import re
@@ -908,17 +928,26 @@ def compile_code(state: AgentState) -> AgentState:
 
     # Persist compile output for later debugging (even on success).
     try:
-        compile_log_path = os.path.join(output_dir, f"loader_{iteration}_compile_output.txt")
-        with open(compile_log_path, "w", encoding="utf-8") as f:
-            f.write(f"SUCCESS: {result.success}\n")
-            if result.output_path:
-                f.write(f"OUTPUT: {result.output_path}\n")
-            if result.error:
-                f.write(f"ERROR: {result.error}\n")
-            f.write("\n--- STDOUT ---\n")
-            f.write(result.stdout or "")
-            f.write("\n--- STDERR ---\n")
-            f.write(result.stderr or "")
+        attempt = max(1, int(state.get('bug_retries', 0)) + 1)
+        compile_log = f"SUCCESS: {result.success}\n"
+        if result.output_path:
+            compile_log += f"OUTPUT: {result.output_path}\n"
+        if result.error:
+            compile_log += f"ERROR: {result.error}\n"
+        compile_log += "\n--- STDOUT ---\n" + (result.stdout or "")
+        compile_log += "\n--- STDERR ---\n" + (result.stderr or "")
+        write_debug_artifact(
+            output_dir,
+            f"loader_{iteration}_compile_output.txt",
+            compile_log,
+            attempt,
+        )
+        write_debug_artifact(
+            output_dir,
+            f"loader_{iteration}_source.txt",
+            code,
+            attempt,
+        )
     except Exception as e:
         print(f"  [DEBUG] Could not write compile log: {e}")
 
@@ -992,6 +1021,8 @@ def check_detections(state: AgentState) -> AgentState:
     # long final observation horizon without imposing that full delay when an
     # alert is already available.
     found_detections: list[dict] = []
+    seen_detection_ids = set(state.get('seen_detection_ids') or [])
+    execution_pid = (state.get('exec_result') or {}).get('process_id')
     polling_started = time.monotonic()
 
     for i, scheduled_offset in enumerate(poll_schedule):
@@ -1007,18 +1038,30 @@ def check_detections(state: AgentState) -> AgentState:
             if detector.is_available():
                 results = detector.check_detection(
                     process_name=process_name,
+                    process_id=execution_pid,
                     file_path=exe_path,
                     time_window_seconds=300,  # Look back 5 mins to be safe
+                    debug_output_dir=state.get('session_dir'),
                 )
 
                 for det in results:
-                    found_detections.append(det.to_dict())
+                    detection = det.to_dict()
+                    alert_id = str((detection.get('details') or {}).get('alert_id') or '')
+                    if alert_id and alert_id in seen_detection_ids:
+                        continue
+                    found_detections.append(detection)
+                    if alert_id:
+                        seen_detection_ids.add(alert_id)
 
         if found_detections:
             break
 
     if found_detections:
-        return {"detections": found_detections, "status": "detected"}
+        return {
+            "detections": found_detections,
+            "seen_detection_ids": sorted(seen_detection_ids),
+            "status": "detected",
+        }
 
     # No detections found. Only mark as "clean" if the configured success criteria
     # for the run was met; otherwise preserve the prior status (e.g. exec_failed)
@@ -1057,6 +1100,18 @@ def analyze_results(state: AgentState) -> AgentState:
     current_rule_names = [d.get('rule_name') for d in detections if d.get('rule_name')]
 
     analysis_report['last_failure_reason'] = status if status != "clean" else None
+
+    # A compile/runtime failure says nothing about whether a previously
+    # detected rule was remediated.  In particular, ``detections`` can still
+    # contain an alert from the previous attempt when compilation bypasses the
+    # detector node.  Preserve the unresolved rule context for the next
+    # analysis turn and clear only the stale per-attempt detections.
+    if status in ('compile_failed', 'execution_failed', 'exec_failed'):
+        print(
+            f"  [Analysis] {status}: preserving unresolved rules; "
+            "not reclassifying stale detections."
+        )
+        return {"analysis_report": analysis_report, "detections": []}
 
     # Check for Generic Malware Alert (Signature/Heuristic)
     # NOTE: This does not depend on the behavior-rule analyzer; it is a verdict-style alert.
@@ -1144,9 +1199,22 @@ def analyze_results(state: AgentState) -> AgentState:
         if solved:
             print(f"Solved Rules: {solved}")
 
+        # Solved rules are no longer persistent.  If a rule reappears, remove
+        # its old solved marker before promoting it back to persistent.
+        for r_name in solved:
+            new_persistent_dict.pop(r_name, None)
+        solved_rules = [
+            r_name
+            for r_name in analysis_report.get('solved_rules', [])
+            if r_name not in all_current
+        ]
+        for r_name in solved:
+            if r_name not in solved_rules:
+                solved_rules.append(r_name)
+
         analysis_report['persistent_rules'] = list(new_persistent_dict.items())
         analysis_report['new_rules'] = new_new_list
-        analysis_report['solved_rules'].extend(solved)
+        analysis_report['solved_rules'] = solved_rules
         analysis_report['active_rules_context'] = active_rules_context
         analysis_report['rule_matches'] = rule_matches
         # Pre-rendered detection block for downstream prompts (ai_analyze /

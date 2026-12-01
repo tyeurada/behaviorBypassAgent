@@ -1,7 +1,8 @@
 """Elastic Defend / Elasticsearch detector implementation."""
 
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional, List
 
 from elasticsearch import Elasticsearch
@@ -127,6 +128,7 @@ class ElasticDetector(Detector):
         file_path: Optional[str] = None,
         time_window_seconds: int = 60,
         use_smart_filtering: bool = True,
+        process_id: Optional[int] = None,
         **kwargs
     ) -> List[DetectionResult]:
         """Check for Elastic Defend alerts."""
@@ -136,13 +138,14 @@ class ElasticDetector(Detector):
             return []
         
         # Build time range
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         start_time = now - timedelta(seconds=time_window_seconds)
         
         if self.debug:
             print(f"\n[ELASTIC DEBUG]")
             print(f"  Time range: {start_time.isoformat()} to {now.isoformat()} ({time_window_seconds}s)")
             print(f"  Process filter: {process_name}")
+            print(f"  Process ID filter: {process_id}")
             print(f"  File filter: {file_path}")
             print(f"  Smart filtering: {use_smart_filtering}")
             
@@ -160,6 +163,24 @@ class ElasticDetector(Detector):
                 }
             }
         ]
+
+        if process_id is not None:
+            # Endpoint alerts may describe the loader itself (for example a
+            # VirtualProtect alert) or a child created by it (for example a
+            # WinExec/process-start alert). Require the current loader PID in
+            # either position so retries that reuse loader_N.py cannot consume
+            # a delayed alert from an earlier execution.
+            must_clauses.append({
+                "bool": {
+                    "should": [
+                        {"term": {"process.pid": process_id}},
+                        {"term": {"process.parent.pid": process_id}},
+                        {"term": {"process.Ext.real.pid": process_id}},
+                        {"term": {"process.parent.Ext.real.pid": process_id}},
+                    ],
+                    "minimum_should_match": 1,
+                }
+            })
         
         if use_smart_filtering and (process_name or file_path):
             should_clauses = []
@@ -283,10 +304,17 @@ class ElasticDetector(Detector):
                 fallback_hits = fallback_response.get('hits', {}).get('hits', [])
                 
                 # --- NEW: Dump RAW alerts for debugging ---
-                if self.debug and fallback_hits:
+                debug_output_dir = kwargs.get('debug_output_dir')
+                if self.debug and fallback_hits and debug_output_dir:
                     try:
                         import json
-                        dump_file = "elastic_raw_hits.json"
+                        dump_directory = Path(debug_output_dir)
+                        dump_directory.mkdir(parents=True, exist_ok=True)
+                        dump_file = dump_directory / (
+                            f"elastic_raw_hits_pid_{process_id}.json"
+                            if process_id is not None
+                            else "elastic_raw_hits.json"
+                        )
                         with open(dump_file, "w", encoding="utf-8") as f:
                             json.dump([h.get('_source', {}) for h in fallback_hits], f, indent=2, default=str)
                         print(f"  [DEBUG] Dumped {len(fallback_hits)} raw alerts to {dump_file}")
@@ -313,6 +341,31 @@ class ElasticDetector(Detector):
                 filtered_hits = []
                 for hit in fallback_hits:
                     source = hit.get('_source', {})
+                    if process_id is not None:
+                        process = source.get('process', {})
+                        parent = process.get('parent', {}) if isinstance(process, dict) else {}
+                        process_ext = process.get('Ext', {}) if isinstance(process, dict) else {}
+                        parent_ext = parent.get('Ext', {}) if isinstance(parent, dict) else {}
+                        raw_candidate_pids = {
+                            source.get('process.pid'),
+                            source.get('process.parent.pid'),
+                            process.get('pid') if isinstance(process, dict) else None,
+                            parent.get('pid') if isinstance(parent, dict) else None,
+                            (process_ext.get('real') or {}).get('pid')
+                            if isinstance(process_ext, dict) else None,
+                            (parent_ext.get('real') or {}).get('pid')
+                            if isinstance(parent_ext, dict) else None,
+                        }
+                        candidate_pids = set()
+                        for candidate in raw_candidate_pids:
+                            if candidate is None:
+                                continue
+                            try:
+                                candidate_pids.add(int(candidate))
+                            except (TypeError, ValueError):
+                                continue
+                        if process_id not in candidate_pids:
+                            continue
                     text_parts = []
                     for obj, key in [(source.get('process', {}), 'name'), (source.get('process', {}), 'executable'),
                                      (source.get('process', {}), 'command_line'),
@@ -392,6 +445,16 @@ class ElasticDetector(Detector):
             
             # Extract memory/behavior indicators
             details = {}
+
+            signal = source.get('signal', {})
+            event = source.get('event', {})
+            alert_id = hit.get('_id') or source.get('kibana.alert.uuid')
+            if not alert_id and isinstance(signal, dict):
+                alert_id = signal.get('_id')
+            if not alert_id and isinstance(event, dict):
+                alert_id = event.get('id')
+            if alert_id:
+                details['alert_id'] = str(alert_id)
             
             # CRITICAL: Extract rule ID from multiple possible locations
             # This is the key to linking Elastic alerts to TOML behavior rules
@@ -458,7 +521,7 @@ class ElasticDetector(Detector):
         if not self.is_available():
             return []
         
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         start_time = now - timedelta(seconds=time_window_seconds)
         
         # Query for memory-related alerts

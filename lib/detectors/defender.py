@@ -71,6 +71,7 @@ class DefenderDetector(Detector):
         process_name: Optional[str] = None,
         file_path: Optional[str] = None,
         time_window_seconds: int = 60,
+        process_id: Optional[int] = None,
         **kwargs  # 追加
     ) -> List[DetectionResult]:
         """Check Windows Defender for detections."""
@@ -83,6 +84,7 @@ class DefenderDetector(Detector):
         # Check Windows Event Log for Defender events
         event_results = self._check_event_log(
             process_name=process_name,
+            process_id=process_id,
             file_path=file_path,
             time_window_seconds=time_window_seconds
         )
@@ -100,6 +102,7 @@ class DefenderDetector(Detector):
     def _check_event_log(
         self,
         process_name: Optional[str],
+        process_id: Optional[int],
         file_path: Optional[str],
         time_window_seconds: int
     ) -> List[DetectionResult]:
@@ -117,11 +120,13 @@ foreach ($event in $events) {{
     $xml = [xml]$event.ToXml()
     $data = @{{
         TimeCreated = $event.TimeCreated.ToString("o")
+        RecordId = $event.RecordId
         EventId = $event.Id
         Message = $event.Message
         ThreatName = ($xml.Event.EventData.Data | Where-Object {{ $_.Name -eq "Threat Name" }})."#text"
         Path = ($xml.Event.EventData.Data | Where-Object {{ $_.Name -eq "Path" }})."#text"
         ProcessName = ($xml.Event.EventData.Data | Where-Object {{ $_.Name -eq "Process Name" }})."#text"
+        ProcessId = ($xml.Event.EventData.Data | Where-Object {{ $_.Name -eq "Process ID" }})."#text"
         Action = ($xml.Event.EventData.Data | Where-Object {{ $_.Name -eq "Action Name" }})."#text"
         Severity = ($xml.Event.EventData.Data | Where-Object {{ $_.Name -eq "Severity Name" }})."#text"
     }}
@@ -150,6 +155,15 @@ foreach ($event in $events) {{
                         # Filter by process name or file path if specified
                         if process_name and process_name.lower() not in str(data.get('ProcessName', '')).lower():
                             continue
+                        if process_id is not None:
+                            raw_event_pid = data.get('ProcessId')
+                            if raw_event_pid:
+                                try:
+                                    event_pid = int(str(raw_event_pid), 0)
+                                except ValueError:
+                                    continue
+                                if event_pid != process_id:
+                                    continue
                         if file_path and file_path.lower() not in str(data.get('Path', '')).lower():
                             continue
                         
@@ -163,6 +177,7 @@ foreach ($event in $events) {{
                             file_path=data.get('Path'),
                             details={
                                 'event_id': data.get('EventId'),
+                                'alert_id': f"defender-event:{data.get('RecordId')}",
                                 'action': data.get('Action'),
                                 'time_created': data.get('TimeCreated')
                             },
@@ -233,6 +248,10 @@ Get-MpThreatDetection |
                         file_path=resources[0] if resources else None,
                         details={
                             'threat_id': threat.get('ThreatID'),
+                            'alert_id': (
+                                f"defender-threat:{threat.get('ThreatID')}:"
+                                f"{threat.get('InitialDetectionTime')}"
+                            ),
                             'action_success': threat.get('ActionSuccess'),
                             'resources': resources
                         },

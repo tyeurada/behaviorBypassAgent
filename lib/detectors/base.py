@@ -75,12 +75,14 @@ class Detector(ABC):
         process_name: Optional[str] = None,
         file_path: Optional[str] = None,
         time_window_seconds: int = 60,
+        process_id: Optional[int] = None,
         **kwargs  # 追加パラメータを許可
     ) -> List[DetectionResult]:
         """Check for detections related to the executed file/process.
         
         Args:
             process_name: Name of the process to check
+            process_id: PID of the loader execution to correlate (including child alerts)
             file_path: Path to the executed file
             time_window_seconds: How far back to look for detections
             **kwargs: Additional detector-specific parameters
